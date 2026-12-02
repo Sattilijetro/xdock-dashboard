@@ -306,6 +306,9 @@ def _safe_sheet_title(name: str, used: set) -> str:
     return title
 
 
+_DATE_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}( 00:00:00)?$")
+
+
 def _dfs_to_formatted_excel(sheets: dict) -> bytes:
     """{sheet_name: DataFrame} -> one formatted workbook with a tab per sheet."""
     buf, wb, used = io.BytesIO(), Workbook(), set()
@@ -314,11 +317,23 @@ def _dfs_to_formatted_excel(sheets: dict) -> bytes:
         ws = wb.create_sheet(_safe_sheet_title(name, used))
         for ci, col in enumerate(df.columns, 1):
             ws.cell(row=1, column=ci, value=str(col))
+        date_cols = set()
         for ri, row in enumerate(df.itertuples(index=False), 2):
             for ci, val in enumerate(row, 1):
-                ws.cell(row=ri, column=ci, value=_coerce_numeric(None if (isinstance(val, float) and val != val) else val))
+                if isinstance(val, float) and val != val:
+                    val = None
+                elif isinstance(val, str) and _DATE_TEXT.match(val):
+                    val = datetime.strptime(val[:10], "%Y-%m-%d")
+                    date_cols.add(ci)
+                ws.cell(row=ri, column=ci, value=_coerce_numeric(val))
         if ws.max_column:
             _apply_output_formatting(ws)
+            for ci in date_cols:
+                letter = get_column_letter(ci)
+                ws.column_dimensions[letter].width = max(ws.column_dimensions[letter].width or 0, 12)
+                for (cell,) in ws.iter_rows(min_row=2, min_col=ci, max_col=ci):
+                    if isinstance(cell.value, datetime):
+                        cell.number_format = "mm/dd/yyyy"
     wb.save(buf)
     return buf.getvalue()
 
@@ -1575,7 +1590,11 @@ def render_aggregator_tab():
         if not kept:
             errors.append(f"<b>{f.name}</b>: no data found")
         for sheet_name, df in kept:
-            entries.append((f.name, sheet_name, df.dropna(how="all")))
+            # Columns with no header (side pivots, stray SUM cells, notes) are not part of the data
+            unlabeled = [c for c in df.columns if str(c).startswith("Unnamed:") or not str(c).strip()]
+            dropped_cells = int(df[unlabeled].notna().sum().sum()) if unlabeled else 0
+            df = df.drop(columns=unlabeled).dropna(how="all")
+            entries.append((f.name, sheet_name, df, dropped_cells))
 
     for e in errors:
         st.markdown(f'<div class="error-box">{e}</div>', unsafe_allow_html=True)
@@ -1583,14 +1602,16 @@ def render_aggregator_tab():
     if not entries:
         return
 
-    multi_sheet = any(sum(1 for fn, _, _ in entries if fn == f.name) > 1 for f in uploaded_files)
+    multi_sheet = any(sum(1 for e in entries if e[0] == f.name) > 1 for f in uploaded_files)
     groups = {}            # group_key -> {"name": display name, "items": [(file, sheet, df)]}
-    for fn, sn, df in entries:
+    for fn, sn, df, _ in entries:
         key = _sheet_group_key(sn) if multi_sheet else "aggregated"
         g = groups.setdefault(key, {"name": str(sn).strip() if multi_sheet else "Aggregated", "items": []})
         g["items"].append((fn, sn, df))
 
-    file_meta = [{"File": fn, "Sheet": sn, "Output Sheet": g["name"], "Rows": len(df), "Columns": len(df.columns)}
+    dropped_by = {(e[0], e[1]): e[3] for e in entries}
+    file_meta = [{"File": fn, "Sheet": sn, "Output Sheet": g["name"], "Rows": len(df), "Columns": len(df.columns),
+                  "Unlabeled cells skipped": dropped_by[(fn, sn)]}
                  for g in groups.values() for fn, sn, df in g["items"]]
     total_rows = sum(m["Rows"] for m in file_meta)
 
@@ -1607,12 +1628,16 @@ def render_aggregator_tab():
         st.markdown('<div class="info-box">Files have more than one sheet &mdash; sheets with the same name are aggregated '
                     'together, one output sheet each: ' + ", ".join(f"<b>{g['name']}</b> ({len(g['items'])})" for g in groups.values())
                     + '</div>', unsafe_allow_html=True)
-        counts = {fn: 0 for fn, _, _ in entries}
+        counts = {e[0]: 0 for e in entries}
         missing = [(g["name"], sorted(set(counts) - {fn for fn, _, _ in g["items"]})) for g in groups.values()]
         for gname, files in missing:
             if files:
                 st.markdown(f'<div class="warning-box">Sheet <b>{gname}</b> is missing in: {", ".join(files)}. '
                             'Check the sheet name if it should have been included.</div>', unsafe_allow_html=True)
+
+    if any(m["Unlabeled cells skipped"] for m in file_meta):
+        st.markdown('<div class="info-box">Columns without a header (side pivot tables, stray totals) were skipped &mdash; '
+                    'only the labeled data columns are aggregated.</div>', unsafe_allow_html=True)
 
     with st.expander("\U0001f4cb Sheet Breakdown", expanded=True):
         st.dataframe(pd.DataFrame(file_meta), use_container_width=True, hide_index=True)
@@ -1647,6 +1672,10 @@ def render_aggregator_tab():
             with st.expander("\U0001f4cb Merged Preview (first 20 rows per sheet)", expanded=True):
                 try:
                     previews = pd.read_excel(io.BytesIO(out_bytes), sheet_name=None, nrows=20)
+                    for _pdf in previews.values():
+                        for _c in _pdf.columns:
+                            if pd.api.types.is_datetime64_any_dtype(_pdf[_c]):
+                                _pdf[_c] = _pdf[_c].dt.strftime("%m/%d/%Y")
                 except Exception:
                     previews = {}
                 if len(previews) > 1:
