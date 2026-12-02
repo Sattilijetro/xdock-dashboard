@@ -1577,141 +1577,6 @@ def render_aggregator_tab():
 
 
 # =============================================================================
-# SUBTOTAL CALCULATOR TAB
-# =============================================================================
-
-def render_subtotal_tab():
-    st.markdown("""
-    <div style="margin-bottom:20px">
-        <span style="font-family:\'IBM Plex Mono\',monospace;font-size:18px;font-weight:600;color:#80cbc4">\U0001f9ee  Subtotal Calculator</span>
-        <span style="font-size:12px;color:#7a8aaa;margin-left:12px">Sum numeric columns across multiple files with identical structure</span>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.markdown("""
-    <div class="info-box"><b>How to use:</b><br>
-    <span class="step-badge">1</span>Upload any number of Excel files that share the same column layout<br>
-    <span class="step-badge">2</span>Click <b>Calculate Subtotals</b> &mdash; each file\'s numeric totals are computed<br>
-    <span class="step-badge">3</span>Review the per-file breakdown and grand total row<br>
-    <span class="step-badge">4</span>Download the summary as Excel
-    </div>
-    """, unsafe_allow_html=True)
-
-    uploaded_files = st.file_uploader(
-        "Upload files for subtotal calculation",
-        type=["xlsx", "xls", "csv"],
-        accept_multiple_files=True,
-        key="sub_uploader",
-        label_visibility="collapsed",
-    )
-
-    if not uploaded_files:
-        st.markdown("""
-        <div style="text-align:center;padding:48px 0;color:#3a4a6a;border:1.5px dashed #2a3a5c;border-radius:12px;margin-top:12px;">
-            <div style="font-size:40px;margin-bottom:12px">&#x2191;</div>
-            <div style="font-family:\'IBM Plex Mono\',monospace;font-size:14px">Drop your files here to calculate combined totals</div>
-            <div style="font-size:12px;margin-top:6px">Excel (.xlsx, .xls) or CSV</div>
-        </div>
-        """, unsafe_allow_html=True)
-        return
-
-    dfs, names, errors = [], [], []
-    for f in uploaded_files:
-        df, err = _read_first_sheet(f)
-        if err:
-            errors.append(f"<b>{f.name}</b>: {err}")
-        else:
-            dfs.append(df)
-            names.append(f.name)
-
-    for e in errors:
-        st.markdown(f'<div class="error-box">{e}</div>', unsafe_allow_html=True)
-
-    if not dfs:
-        return
-
-    st.markdown(f"""
-    <div class="metric-row">
-        <div class="metric-card"><div class="metric-value">{len(dfs)}</div><div class="metric-label">Files Loaded</div></div>
-        <div class="metric-card"><div class="metric-value">{sum(len(d) for d in dfs):,}</div><div class="metric-label">Total Rows</div></div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    col1, _, _ = st.columns([1, 1, 2])
-    with col1:
-        if st.button("Calculate Subtotals", key="sub_process"):
-            st.session_state.pop("sub_output", None)
-            st.session_state["sub_triggered"] = True
-
-    if st.session_state.get("sub_triggered"):
-        if "sub_output" not in st.session_state:
-            with st.spinner("Calculating subtotals..."):
-                try:
-                    canon   = _build_canonical_columns(dfs)
-                    aligned = [_align_df(df, canon) for df in dfs]
-
-                    numeric_cols, seen_norm = [], set()
-                    for df in aligned:
-                        for col in df.columns:
-                            n = _normalize_col(col)
-                            if n not in seen_norm:
-                                coerced = pd.to_numeric(df[col], errors="coerce")
-                                if coerced.notna().any():
-                                    numeric_cols.append(col)
-                                    seen_norm.add(n)
-
-                    if not numeric_cols:
-                        st.session_state["sub_output"] = (None, None, "No numeric columns detected across the uploaded files.")
-                    else:
-                        rows = []
-                        for name, df in zip(names, aligned):
-                            row = {"File": name}
-                            for col in numeric_cols:
-                                if col in df.columns:
-                                    row[col] = pd.to_numeric(df[col], errors="coerce").sum()
-                                else:
-                                    row[col] = 0.0
-                            rows.append(row)
-                        summary = pd.DataFrame(rows)
-                        grand   = {"File": "GRAND TOTAL"}
-                        for col in numeric_cols:
-                            grand[col] = summary[col].sum()
-                        summary = pd.concat([summary, pd.DataFrame([grand])], ignore_index=True)
-                        st.session_state["sub_output"] = (
-                            _df_to_formatted_excel(summary, "Subtotals"),
-                            "Subtotals_Output.xlsx",
-                            None,
-                        )
-                except Exception as exc:
-                    st.session_state["sub_output"] = (None, None, str(exc))
-
-        out_bytes, out_name, out_err = st.session_state["sub_output"]
-        if out_err:
-            st.markdown(f'<div class="error-box">{out_err}</div>', unsafe_allow_html=True)
-        else:
-            try:
-                preview_df = pd.read_excel(io.BytesIO(out_bytes), sheet_name=0, nrows=50)
-            except Exception:
-                preview_df = pd.DataFrame()
-            st.markdown(
-                f'<div class="success-box">Subtotal calculation complete &mdash; '
-                f'<b>{len(names)} file(s)</b> summarised</div>',
-                unsafe_allow_html=True,
-            )
-            with st.expander("\U0001f4cb Subtotal Preview", expanded=True):
-                st.dataframe(preview_df, use_container_width=True, height=300)
-            col_a, _, _ = st.columns([1, 1, 2])
-            with col_a:
-                st.download_button(
-                    label="Download Subtotals",
-                    data=out_bytes,
-                    file_name=out_name,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="sub_download",
-                )
-
-
-# =============================================================================
 # LOADS TO ARCHIVE TAB (Ascend export -> HTML action report)
 # =============================================================================
 
@@ -1954,7 +1819,7 @@ def render_fob_tab():
 # MAIN — TAB LAYOUT
 # =============================================================================
 
-ALL_TABS = list(XDOCKS.keys()) + ["📁  Aggregator", "🧮  Subtotal", "🗂️  Loads to Archive", "📝  FOB Script"]
+ALL_TABS = list(XDOCKS.keys()) + ["📁  Aggregator", "🗂️  Loads to Archive", "📝  FOB Script"]
 tabs = st.tabs(ALL_TABS)
 
 for tab_idx, (xdock_display, xdock_cfg) in enumerate(XDOCKS.items()):
@@ -2037,10 +1902,7 @@ with tabs[len(XDOCKS)]:
     render_aggregator_tab()
 
 with tabs[len(XDOCKS) + 1]:
-    render_subtotal_tab()
-
-with tabs[len(XDOCKS) + 2]:
     render_archive_tab()
 
-with tabs[len(XDOCKS) + 3]:
+with tabs[len(XDOCKS) + 2]:
     render_fob_tab()
