@@ -24,6 +24,11 @@ try:
     ARCHIVE_ENABLED, ARCHIVE_IMPORT_ERROR = True, ""
 except Exception as _exc:  # show the real reason in the tab instead of failing silently
     ARCHIVE_ENABLED, ARCHIVE_IMPORT_ERROR = False, f"{type(_exc).__name__}: {_exc}"
+try:
+    import fob_script as _fob_mod
+    FOB_ENABLED, FOB_IMPORT_ERROR = True, ""
+except Exception as _exc:
+    FOB_ENABLED, FOB_IMPORT_ERROR = False, f"{type(_exc).__name__}: {_exc}"
 
 st.set_page_config(
     page_title="Invoice Automation Dashboard",
@@ -1789,7 +1794,7 @@ def render_archive_tab():
                      column_config={"Oldest Delivery": st.column_config.DateColumn(format="MM/DD/YYYY"),
                                     "Newest Delivery": st.column_config.DateColumn(format="MM/DD/YYYY")})
 
-    col_a, _, _ = st.columns([1, 1, 2])
+    col_a, col_b, _ = st.columns([1, 1, 2])
     with col_a:
         st.download_button(
             label="Download HTML Report",
@@ -1798,6 +1803,18 @@ def render_archive_tab():
             mime="text/html",
             key="archive_download",
         )
+    with col_b:
+        try:
+            xlsx_bytes = mod.build_workbook(d, g, uploaded.name, min_days=int(min_days))
+            st.download_button(
+                label="Download SharePoint Tracker (.xlsx)",
+                data=xlsx_bytes,
+                file_name=f"Loads_To_Archive_{datetime.now():%Y%m%d}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="archive_xlsx_download",
+            )
+        except Exception as exc:
+            st.markdown(f'<div class="error-box">Could not build the Excel tracker: {exc}</div>', unsafe_allow_html=True)
 
     with st.expander("\U0001f441\ufe0f Preview HTML report", expanded=False):
         # Report content is HTML-escaped by loads_archive_report, so embedding it is safe.
@@ -1809,10 +1826,132 @@ def render_archive_tab():
 
 
 # =============================================================================
+# WW FOB SCRIPT TAB (PO list -> TN3270 On-Order Maintenance macro)
+# =============================================================================
+
+def render_fob_tab():
+    import html as _html
+    st.markdown("""
+    <div style="margin-bottom:20px">
+        <span style="font-family:\'IBM Plex Mono\',monospace;font-size:18px;font-weight:600;color:#ce93d8">\U0001f4dd  WW FOB Script</span>
+        <span style="font-size:12px;color:#7a8aaa;margin-left:12px">Build the WW On-Order Maintenance script that updates FOB charge + date on a list of POs</span>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if not FOB_ENABLED:
+        st.markdown(
+            '<div class="warning-box"><b>Could not load fob_script.py.</b> '
+            'Make sure it is in the same folder as app.py, then restart / reboot the app.<br>'
+            f'<span style="font-family:monospace;font-size:12px">{_html.escape(FOB_IMPORT_ERROR)}</span></div>',
+            unsafe_allow_html=True)
+        return
+
+    mod = importlib.reload(_fob_mod)
+
+    st.markdown("""
+    <div class="info-box"><b>How to use:</b><br>
+    <span class="step-badge">1</span>Upload the PO list (.xlsx or .csv) with a <b>PO</b> column, a <b>FOB</b> column (FOB / FOB Chrg / Updated FOB) and optionally a date column<br>
+    <span class="step-badge">2</span>Pick the date: from the file, or one date for all POs. Past dates are flagged &mdash; they are the most likely reason a run stalls<br>
+    <span class="step-badge">3</span>Review the PO table and any flags (duplicates, zero FOB, rounding)<br>
+    <span class="step-badge">4</span>Download <b>FOB_Script_&lt;Vendor&gt;.txt</b> and run it in WW from screen CSMOOM1
+    </div>
+    """, unsafe_allow_html=True)
+
+    uploaded = st.file_uploader(
+        "Upload PO list",
+        type=["xlsx", "xls", "csv"],
+        key="fob_uploader",
+        label_visibility="collapsed",
+    )
+    if not uploaded:
+        st.markdown("""
+        <div style="text-align:center;padding:48px 0;color:#3a4a6a;border:1.5px dashed #2a3a5c;border-radius:12px;margin-top:12px;">
+            <div style="font-size:40px;margin-bottom:12px">&#x2191;</div>
+            <div style="font-family:\'IBM Plex Mono\',monospace;font-size:14px">Drop the PO / FOB list here</div>
+            <div style="font-size:12px;margin-top:6px">Excel or CSV</div>
+        </div>
+        """, unsafe_allow_html=True)
+        return
+
+    today = datetime.now().date()
+    try:
+        _, _, _, has_dates = mod.read_rows(io.BytesIO(uploaded.getvalue()), uploaded.name)
+    except Exception as exc:
+        st.markdown(f'<div class="error-box"><b>Could not read the file:</b> {_html.escape(str(exc))}</div>', unsafe_allow_html=True)
+        return
+
+    col1, col2, col3 = st.columns([1.3, 1, 1])
+    with col1:
+        options = (["Use dates from the file", "Use one date for all POs"] if has_dates
+                   else ["Use one date for all POs"])
+        date_mode = st.radio("Date", options, key="fob_date_mode")
+        if not has_dates:
+            st.caption("No date column found in the file.")
+    with col2:
+        default_date = st.date_input(
+            "Date for all POs" if date_mode == "Use one date for all POs" else "Date for POs with no date in the file",
+            value=today, format="MM/DD/YYYY", key="fob_default_date")
+        past_to_today = st.checkbox(f"Change past dates to today ({today:%m/%d/%y})", value=False, key="fob_past_today")
+    with col3:
+        vendor = st.text_input("Vendor (for the file name)", value=mod.vendor_from_filename(uploaded.name),
+                               key=f"fob_vendor_{uploaded.name}")
+
+    try:
+        res = mod.build(io.BytesIO(uploaded.getvalue()), uploaded.name, default_date=default_date,
+                        use_file_dates=(date_mode == "Use dates from the file"),
+                        past_to_today=past_to_today, today=today)
+    except Exception as exc:
+        st.markdown(f'<div class="error-box"><b>Could not build the script:</b> {_html.escape(str(exc))}</div>', unsafe_allow_html=True)
+        return
+
+    for n in res.notes:
+        st.markdown(f'<div class="info-box">{_html.escape(n)}</div>', unsafe_allow_html=True)
+    for w in res.warnings:
+        st.markdown(f'<div class="warning-box">&#9888;&#65039; {_html.escape(w)}</div>', unsafe_allow_html=True)
+    if res.errors:
+        for e in res.errors:
+            st.markdown(f'<div class="error-box">{_html.escape(e)}</div>', unsafe_allow_html=True)
+        if res.conflicts:
+            st.dataframe(pd.DataFrame(res.conflicts), use_container_width=True, hide_index=True)
+        return
+
+    date_counts = pd.Series([r["Date"] for r in res.rows]).value_counts().sort_index()
+    st.markdown(f"""
+    <div class="metric-row">
+        <div class="metric-card"><div class="metric-value">{len(res.rows):,}</div><div class="metric-label">POs in Script</div></div>
+        <div class="metric-card"><div class="metric-value">{len(date_counts)}</div><div class="metric-label">Distinct Dates</div></div>
+        <div class="metric-card"><div class="metric-value">{res.duplicates_removed}</div><div class="metric-label">Duplicates Removed</div></div>
+        <div class="metric-card"><div class="metric-value">{sum(1 for r in res.rows if r["FOB keyed"] == "00000")}</div><div class="metric-label">Zero / Blank FOB</div></div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.markdown('<div class="success-box">Dates used: ' + ", ".join(f"<b>{d}</b> ({c})" for d, c in date_counts.items())
+                + ". Script verified against the approved template (only PO, FOB and date lines differ).</div>",
+                unsafe_allow_html=True)
+
+    with st.expander("\U0001f4cb POs in script order", expanded=len(res.rows) <= 25):
+        st.dataframe(pd.DataFrame(res.rows), use_container_width=True, hide_index=True)
+
+    safe_vendor = re.sub(r"[^A-Za-z0-9_-]+", "_", vendor).strip("_") or "Vendor"
+    col_a, _ = st.columns([1, 3])
+    with col_a:
+        st.download_button(
+            label=f"Download FOB_Script_{safe_vendor}.txt",
+            data=mod.script_bytes(res.script),
+            file_name=f"FOB_Script_{safe_vendor}.txt",
+            mime="text/plain",
+            key="fob_download",
+        )
+
+    with st.expander("\U0001f441\ufe0f Preview script", expanded=len(res.rows) == 1):
+        st.caption("Some 'key tab' lines end with a space on purpose. Prefer the downloaded file over copy/paste.")
+        st.code(res.script if len(res.rows) <= 5 else res.script[: len(mod.block("000-00000", 0, "01/01/26")) * 2] + "\n...", language=None)
+
+
+# =============================================================================
 # MAIN — TAB LAYOUT
 # =============================================================================
 
-ALL_TABS = list(XDOCKS.keys()) + ["📁  Aggregator", "🧮  Subtotal", "🗂️  Loads to Archive"]
+ALL_TABS = list(XDOCKS.keys()) + ["📁  Aggregator", "🧮  Subtotal", "🗂️  Loads to Archive", "📝  FOB Script"]
 tabs = st.tabs(ALL_TABS)
 
 for tab_idx, (xdock_display, xdock_cfg) in enumerate(XDOCKS.items()):
@@ -1899,3 +2038,6 @@ with tabs[len(XDOCKS) + 1]:
 
 with tabs[len(XDOCKS) + 2]:
     render_archive_tab()
+
+with tabs[len(XDOCKS) + 3]:
+    render_fob_tab()
