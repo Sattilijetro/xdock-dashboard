@@ -256,6 +256,72 @@ def _df_to_formatted_excel(df, sheet_name="Output"):
     wb.save(buf)
     return buf.getvalue()
 
+def _sheet_group_key(sheet_name: str) -> str:
+    """Normalize a sheet name so 'AP', 'ap ', 'AP (2)' and 'AP_1' all group together."""
+    n = str(sheet_name).strip().lower()
+    n = re.sub(r"\(\s*\d+\s*\)$", "", n)          # trailing "(2)"
+    n = re.sub(r"[\s_\-]+\d+$", "", n)               # trailing "_1", " 2"
+    return re.sub(r"[^a-z0-9]+", " ", n).strip() or "sheet"
+
+
+def _dedupe_columns(cols):
+    """Make column names unique: Amount, Amount (2), Amount (3)..."""
+    seen, out = {}, []
+    for c in cols:
+        c = str(c).strip()
+        k = _normalize_col(c)
+        if k in seen:
+            seen[k] += 1
+            c = f"{c} ({seen[k]})"
+        else:
+            seen[k] = 1
+        out.append(c)
+    return out
+
+
+def _merge_frames(dfs):
+    """Append DataFrames with columns aligned by normalized name; first file's column order wins."""
+    dfs = [d.copy() for d in dfs]
+    for d in dfs:
+        d.columns = _dedupe_columns(d.columns)
+    canon   = _build_canonical_columns(dfs)
+    aligned = []
+    for d in dfs:
+        a = _align_df(d, canon)
+        a.columns = _dedupe_columns(a.columns)
+        aligned.append(a)
+    merged = pd.concat(aligned, axis=0, ignore_index=True, sort=False)
+    first_cols = list(dict.fromkeys(c for c in aligned[0].columns if c in merged.columns))
+    extra_cols = [c for c in merged.columns if c not in first_cols]
+    return merged[first_cols + extra_cols]
+
+
+def _safe_sheet_title(name: str, used: set) -> str:
+    base = re.sub(r"[\[\]\:\*\?\/\\]", "_", str(name)).strip()[:31] or "Sheet"
+    title, i = base, 2
+    while title.lower() in used:
+        suffix = f" ({i})"
+        title, i = base[:31 - len(suffix)] + suffix, i + 1
+    used.add(title.lower())
+    return title
+
+
+def _dfs_to_formatted_excel(sheets: dict) -> bytes:
+    """{sheet_name: DataFrame} -> one formatted workbook with a tab per sheet."""
+    buf, wb, used = io.BytesIO(), Workbook(), set()
+    wb.remove(wb.active)
+    for name, df in sheets.items():
+        ws = wb.create_sheet(_safe_sheet_title(name, used))
+        for ci, col in enumerate(df.columns, 1):
+            ws.cell(row=1, column=ci, value=str(col))
+        for ri, row in enumerate(df.itertuples(index=False), 2):
+            for ci, val in enumerate(row, 1):
+                ws.cell(row=ri, column=ci, value=_coerce_numeric(None if (isinstance(val, float) and val != val) else val))
+        if ws.max_column:
+            _apply_output_formatting(ws)
+    wb.save(buf)
+    return buf.getvalue()
+
 def to_excel_bytes(df: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -1472,7 +1538,7 @@ def render_aggregator_tab():
 
     st.markdown("""
     <div class="info-box"><b>How to use:</b><br>
-    <span class="step-badge">1</span>Upload two or more Excel files &mdash; column order and extra columns are handled automatically<br>
+    <span class="step-badge">1</span>Upload two or more Excel files &mdash; column order and extra columns are handled automatically. Files with several sheets (e.g. <b>AP</b> and <b>Detail</b>) are aggregated sheet by sheet into matching tabs<br>
     <span class="step-badge">2</span>Review the file summary<br>
     <span class="step-badge">3</span>Click <b>Aggregate Files</b> &mdash; rows are appended sequentially, columns aligned<br>
     <span class="step-badge">4</span>Download the single merged Excel file
@@ -1497,42 +1563,59 @@ def render_aggregator_tab():
         """, unsafe_allow_html=True)
         return
 
-    dfs, file_meta, errors = [], [], []
+    # Read every sheet of every file. Sheets with the same name (e.g. "AP", "Detail") are
+    # aggregated together into their own output sheet. Files with a single sheet all go into one.
+    entries, errors = [], []   # (file_name, sheet_name, df)
     for f in uploaded_files:
         sheet_list, err = _read_all_sheets(f)
         if err:
             errors.append(f"<b>{f.name}</b>: {err}")
-        else:
-            for sheet_name, df in sheet_list:
-                dfs.append(df)
-                label = f.name if len(sheet_list) == 1 else f"{f.name}  [{sheet_name}]"
-                file_meta.append({"File": label, "Rows": len(df), "Columns": len(df.columns)})
+            continue
+        kept = [(n, d) for n, d in sheet_list if not (d.empty and len(d.columns) == 0)]
+        if not kept:
+            errors.append(f"<b>{f.name}</b>: no data found")
+        for sheet_name, df in kept:
+            entries.append((f.name, sheet_name, df.dropna(how="all")))
 
     for e in errors:
         st.markdown(f'<div class="error-box">{e}</div>', unsafe_allow_html=True)
 
-    if not dfs:
+    if not entries:
         return
 
+    multi_sheet = any(sum(1 for fn, _, _ in entries if fn == f.name) > 1 for f in uploaded_files)
+    groups = {}            # group_key -> {"name": display name, "items": [(file, sheet, df)]}
+    for fn, sn, df in entries:
+        key = _sheet_group_key(sn) if multi_sheet else "aggregated"
+        g = groups.setdefault(key, {"name": str(sn).strip() if multi_sheet else "Aggregated", "items": []})
+        g["items"].append((fn, sn, df))
+
+    file_meta = [{"File": fn, "Sheet": sn, "Output Sheet": g["name"], "Rows": len(df), "Columns": len(df.columns)}
+                 for g in groups.values() for fn, sn, df in g["items"]]
     total_rows = sum(m["Rows"] for m in file_meta)
-    all_cols   = set()
-    for df in dfs:
-        all_cols.update(_normalize_col(c) for c in df.columns)
 
     st.markdown(f"""
     <div class="metric-row">
         <div class="metric-card"><div class="metric-value">{len(uploaded_files)}</div><div class="metric-label">Files Loaded</div></div>
-        <div class="metric-card"><div class="metric-value">{len(dfs)}</div><div class="metric-label">Sheets Found</div></div>
+        <div class="metric-card"><div class="metric-value">{len(entries)}</div><div class="metric-label">Sheets Found</div></div>
+        <div class="metric-card"><div class="metric-value">{len(groups)}</div><div class="metric-label">Output Sheets</div></div>
         <div class="metric-card"><div class="metric-value">{total_rows:,}</div><div class="metric-label">Total Rows</div></div>
-        <div class="metric-card"><div class="metric-value">{len(all_cols)}</div><div class="metric-label">Unique Columns</div></div>
     </div>
     """, unsafe_allow_html=True)
 
+    if multi_sheet:
+        st.markdown('<div class="info-box">Files have more than one sheet &mdash; sheets with the same name are aggregated '
+                    'together, one output sheet each: ' + ", ".join(f"<b>{g['name']}</b> ({len(g['items'])})" for g in groups.values())
+                    + '</div>', unsafe_allow_html=True)
+        counts = {fn: 0 for fn, _, _ in entries}
+        missing = [(g["name"], sorted(set(counts) - {fn for fn, _, _ in g["items"]})) for g in groups.values()]
+        for gname, files in missing:
+            if files:
+                st.markdown(f'<div class="warning-box">Sheet <b>{gname}</b> is missing in: {", ".join(files)}. '
+                            'Check the sheet name if it should have been included.</div>', unsafe_allow_html=True)
+
     with st.expander("\U0001f4cb Sheet Breakdown", expanded=True):
-        st.dataframe(
-            pd.DataFrame(file_meta),
-            use_container_width=True, hide_index=True
-        )
+        st.dataframe(pd.DataFrame(file_meta), use_container_width=True, hide_index=True)
 
     st.markdown("<br>", unsafe_allow_html=True)
     col1, _, _ = st.columns([1, 1, 2])
@@ -1545,31 +1628,34 @@ def render_aggregator_tab():
         if "agg_output" not in st.session_state:
             with st.spinner("Aligning columns and merging files..."):
                 try:
-                    canon   = _build_canonical_columns(dfs)
-                    aligned = [_align_df(df, canon) for df in dfs]
-                    merged  = pd.concat(aligned, axis=0, ignore_index=True, sort=False)
-                    first_cols = [canon[_normalize_col(c)] for c in dfs[0].columns if _normalize_col(c) in canon]
-                    extra_cols = [c for c in merged.columns if c not in first_cols]
-                    merged     = merged[first_cols + extra_cols]
-                    st.session_state["agg_output"] = (_df_to_formatted_excel(merged, "Aggregated"), "Aggregated_Output.xlsx", None)
-                    # Don't cache merged df — regenerate preview from bytes to save memory
+                    merged = {g["name"]: _merge_frames([df for _, _, df in g["items"]]) for g in groups.values()}
+                    summary = [(name, len(df), len(df.columns)) for name, df in merged.items()]
+                    st.session_state["agg_output"] = (_dfs_to_formatted_excel(merged), "Aggregated_Output.xlsx", None, summary)
                 except Exception as exc:
-                    st.session_state["agg_output"] = (None, None, str(exc))
+                    st.session_state["agg_output"] = (None, None, f"{type(exc).__name__}: {exc}", [])
 
-        out_bytes, out_name, out_err = st.session_state["agg_output"]
+        if len(st.session_state["agg_output"]) != 4:   # result cached by an older version of this tab
+            st.session_state.pop("agg_output", None)
+            st.rerun()
+        out_bytes, out_name, out_err, summary = st.session_state["agg_output"]
         if out_err:
             st.markdown(f'<div class="error-box">{out_err}</div>', unsafe_allow_html=True)
         else:
-            # Read preview from output bytes — single pass
-            try:
-                preview_df = pd.read_excel(io.BytesIO(out_bytes), sheet_name=0, nrows=20)
-                full_idx   = pd.read_excel(io.BytesIO(out_bytes), sheet_name=0, usecols=[0])
-                row_count  = len(full_idx); col_count = len(preview_df.columns); del full_idx
-            except Exception:
-                preview_df, row_count, col_count = pd.DataFrame(), 0, 0
-            st.markdown(f'<div class="success-box">Aggregation complete &mdash; <b>{row_count:,} rows</b> across <b>{col_count} columns</b></div>', unsafe_allow_html=True)
-            with st.expander("\U0001f4cb Merged Preview (first 20 rows)", expanded=True):
-                st.dataframe(preview_df, use_container_width=True, height=300)
+            st.markdown('<div class="success-box">Aggregation complete &mdash; '
+                        + " &nbsp;&#183;&nbsp; ".join(f"<b>{n}</b>: {r:,} rows, {c} columns" for n, r, c in summary)
+                        + '</div>', unsafe_allow_html=True)
+            with st.expander("\U0001f4cb Merged Preview (first 20 rows per sheet)", expanded=True):
+                try:
+                    previews = pd.read_excel(io.BytesIO(out_bytes), sheet_name=None, nrows=20)
+                except Exception:
+                    previews = {}
+                if len(previews) > 1:
+                    for pt, (sheet, pdf) in zip(st.tabs(list(previews)), previews.items()):
+                        with pt:
+                            st.dataframe(pdf, use_container_width=True, height=300)
+                else:
+                    for pdf in previews.values():
+                        st.dataframe(pdf, use_container_width=True, height=300)
             col_a, _, _ = st.columns([1, 1, 2])
             with col_a:
                 st.download_button(label="Download Aggregated File", data=out_bytes, file_name=out_name,
