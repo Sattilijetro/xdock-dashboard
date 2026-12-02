@@ -231,7 +231,8 @@ def read_rows(file, filename: str):
 # Cleaning + building
 # ---------------------------------------------------------------------------
 def build(file, filename: str, default_date: date, use_file_dates: bool = True,
-          past_to_today: bool = False, today: date | None = None) -> Result:
+          past_to_today: bool = False, today: date | None = None, pct=0) -> Result:
+    """pct: percentage added to every FOB before rounding (20 -> 200 becomes 240). 0 = no change."""
     today = today or date.today()
     res = Result()
     rows, res.notes, res.errors, res.has_file_dates = read_rows(file, filename)
@@ -250,6 +251,17 @@ def build(file, filename: str, default_date: date, use_file_dates: bool = True,
             res.errors.append(f"PO {r.po}: FOB value '{r.fob_raw}' is not a number.")
     if res.errors:
         return res
+
+    # Percentage uplift (applied before rounding)
+    pct = Decimal(str(pct or 0))
+    for r in rows:
+        r.adj_value = r.fob_value
+        if pct and r.fob_value is not None:
+            r.adj_value = r.fob_value * (1 + pct / 100)
+            r.amt = int(r.adj_value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if pct:
+        res.notes.append(f"Added {pct.normalize():f}% to every FOB before rounding (e.g. 200 -> "
+                         f"{int((Decimal(200) * (1 + pct / 100)).quantize(Decimal('1'), rounding=ROUND_HALF_UP))}).")
 
     # Resolve date per row
     for r in rows:
@@ -302,20 +314,28 @@ def build(file, filename: str, default_date: date, use_file_dates: bool = True,
 
     # Large rounding on small FOBs
     for r in ordered:
-        if r.fob_value is not None and r.amt is not None:
-            diff = abs(r.fob_value - r.amt)
-            if r.fob_value != 0 and diff >= Decimal("0.25") and diff / abs(r.fob_value) >= Decimal("0.05"):
-                res.warnings.append(f"PO {r.po}: FOB {r.fob_value} rounds to {r.amt} ({float(diff / abs(r.fob_value)):.0%} change).")
+        v = r.adj_value
+        if v is not None and r.amt is not None:
+            diff = abs(v - r.amt)
+            if v != 0 and diff >= Decimal("0.25") and diff / abs(v) >= Decimal("0.05"):
+                res.warnings.append(f"PO {r.po}: FOB {v.normalize():f} rounds to {r.amt} ({float(diff / abs(v)):.0%} change).")
+        if r.amt is not None and r.amt > 99999:
+            res.errors.append(f"PO {r.po}: FOB {r.amt} is more than 5 digits and cannot be keyed.")
 
     # Build script
     parts = []
     for r in ordered:
         amt = r.amt or 0
         parts.append(block(r.po, amt, r.final_date.strftime("%m/%d/%y")))
-        res.rows.append({"PO": r.po, "FOB (file)": "" if r.fob_raw is None else str(r.fob_raw),
-                         "FOB keyed": f"{amt:05d}", "Date": r.final_date.strftime("%m/%d/%y"),
+        row = {"PO": r.po, "FOB (file)": "" if r.fob_raw is None else str(r.fob_raw)}
+        if pct:
+            row[f"FOB + {pct.normalize():f}%"] = "" if r.adj_value is None else f"{r.adj_value:.2f}"
+        res.rows.append({**row, "FOB keyed": f"{amt:05d}", "Date": r.final_date.strftime("%m/%d/%y"),
                          "Date source": r.date_source, "Sheet / Row": f"{r.sheet}!{r.excel_row}"})
     res.script = "".join(parts)
+    if res.errors:
+        res.script = ""
+        return res
 
     # Verify
     problems = verify(res.script, [x["PO"] for x in res.rows])
