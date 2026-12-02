@@ -349,6 +349,172 @@ update();
 </script></body></html>"""
 
 
+# ---------- Excel workbook (for SharePoint / Excel for the web) ----------
+def build_workbook(d, g, source_name, as_of=None, min_days=DEFAULT_MIN_DAYS):
+    """Shared tracking workbook: planners tick 'Archived' on the Loads sheet, the Summary updates live."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.formatting.rule import CellIsRule, DataBarRule, FormulaRule
+    from openpyxl.worksheet.datavalidation import DataValidation
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    as_of = as_of or datetime.now()
+    F = "Arial"
+    NAVY, RED, GREEN = "1F3864", "C00000", "2F7D32"
+    hdr_fill, hdr_font = PatternFill("solid", fgColor=NAVY), Font(name=F, bold=True, color="FFFFFF")
+    inp_fill = PatternFill("solid", fgColor="FFF2CC")
+    thin = Side(style="thin", color="BFBFBF")
+
+    wb = Workbook()
+    s = wb.active
+    s.title = "Summary"
+    L = wb.create_sheet("Loads")
+
+    # ---- Loads sheet ----
+    heads = ["Archived", "Load ID", "Load Planner", "Delivered", "Days Since Delivery", "Pickup",
+             "Delivery", "Delivery City", "State", "Carrier", "Archived By", "Notes"]
+    L.append(heads)
+    order = {p: i for i, p in enumerate(g.index)}
+    dd = d.assign(_o=d["Load Planner"].map(order)).sort_values(["_o", "Delivery Date"])
+    for i, (_, r) in enumerate(dd.iterrows(), start=2):
+        val = lambda c: (None if pd.isna(r[c]) else str(r[c]).strip())
+        L.append([False, int(r["Load ID"]) if str(r["Load ID"]).isdigit() else r["Load ID"], r["Load Planner"],
+                  r["Delivery Date"].to_pydatetime(), f"=TODAY()-D{i}", val("First Pick Name"), val("Last Drop Name"),
+                  val("Last Drop City"), val("Last Drop State"), val("Carrier"), None, None])
+    n = L.max_row
+    for c in L[1]:
+        c.font, c.fill = hdr_font, hdr_fill
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for row in L.iter_rows(min_row=2, max_row=n):
+        for c in row:
+            c.font = Font(name=F)
+        row[0].alignment = Alignment(horizontal="center")
+        row[3].number_format = "mm/dd/yyyy"
+        row[4].number_format = "0"
+        row[4].alignment = Alignment(horizontal="center")
+        row[10].fill = row[11].fill = inp_fill
+    row_fill = PatternFill("solid", fgColor="FFF2CC")
+    for row in L.iter_rows(min_row=2, max_row=n, max_col=1):
+        row[0].fill = row_fill
+    dv = DataValidation(type="list", formula1='"TRUE,FALSE"', allow_blank=False,
+                        error="Choose TRUE (archived) or FALSE.", errorTitle="Archived")
+    L.add_data_validation(dv)
+    dv.add(f"A2:A{n}")
+    L.conditional_formatting.add(f"A2:L{n}", FormulaRule(formula=["$A2=TRUE"],
+        fill=PatternFill("solid", fgColor="E2EFDA"), font=Font(name=F, color="7F7F7F", strike=True)))
+    L.conditional_formatting.add(f"E2:E{n}", FormulaRule(formula=["AND($A2=FALSE,$E2>14)"], font=Font(name=F, bold=True, color=RED)))
+    t = Table(displayName="Loads", ref=f"A1:L{n}")
+    t.tableStyleInfo = TableStyleInfo(name="TableStyleLight9", showRowStripes=True)
+    L.add_table(t)
+    L.freeze_panes = "C2"
+    for i, w in enumerate([11, 10, 22, 12, 11, 34, 34, 18, 7, 26, 18, 28], 1):
+        L.column_dimensions[chr(64 + i)].width = w
+    L.row_dimensions[1].height = 32
+
+    # ---- Summary sheet ----
+    A = f"Loads!$A$2:$A${n}"; P = f"Loads!$C$2:$C${n}"; D = f"Loads!$D$2:$D${n}"; E = f"Loads!$E$2:$E${n}"
+    s.sheet_view.showGridLines = False
+    s["A1"] = "Delivered Loads to Archive in Ascend"
+    s["A1"].font = Font(name=F, bold=True, size=18, color=NAVY)
+    s["A2"] = ("Loads that are Delivered but not archived in Ascend are left out of the Savings report. "
+               "Archive each load in Ascend, then set Archived = TRUE on the Loads sheet (or tick its checkbox). "
+               "This page updates for everyone.")
+    s["A2"].font = Font(name=F, size=10, color="404040")
+    s["A2"].alignment = Alignment(wrap_text=True, vertical="top")
+    s.merge_cells("A2:H2"); s.row_dimensions[2].height = 30
+
+    first, last = d["Delivery Date"].min(), d["Delivery Date"].max()
+    info = [("Export loaded", as_of.strftime("%m/%d/%Y %I:%M %p")), ("Source file", source_name),
+            ("Deliveries covered", f"{fdate(first)} – {fdate(last)}"),
+            ("Rule", f"Load Status = Delivered, delivered on or before {fdate(cutoff_date(as_of, min_days))} ({min_days}+ days)")]
+    for k, (lab, v) in enumerate(info, start=4):
+        s.cell(k, 1, lab).font = Font(name=F, bold=True, color="595959")
+        s.cell(k, 2, v).font = Font(name=F)
+    s["E4"] = "Filter: delivered from"; s["E5"] = "Filter: delivered to"
+    for c in ("E4", "E5"):
+        s[c].font = Font(name=F, bold=True, color="595959")
+    s["G4"], s["G5"] = first.to_pydatetime(), last.to_pydatetime()
+    for c in ("G4", "G5"):
+        s[c].number_format = "mm/dd/yyyy"; s[c].fill = inp_fill; s[c].font = Font(name=F, bold=True, color="0000FF")
+    s["E6"] = "Change the yellow dates to filter every number on this page."
+    s["E6"].font = Font(name=F, italic=True, size=9, color="7F7F7F")
+    rng = f'{D},">="&$G$4,{D},"<="&$G$5'
+
+    # KPIs
+    kpis = [("Loads in range", f"=COUNTIFS({rng})", "#,##0"),
+            ("Archived", f"=COUNTIFS({A},TRUE,{rng})", "#,##0"),
+            ("Left to archive", "=A10-C10", "#,##0"),
+            ("% complete", '=IF(A10=0,0,C10/A10)', "0%"),
+            ("Left, over 14 days old", f'=COUNTIFS({A},FALSE,{E},">14",{rng})', "#,##0"),
+            ("Oldest left", f'=IF(E10=0,"—",_xlfn.MINIFS({D},{A},FALSE,{rng}))', "mm/dd/yyyy")]
+    for j, (lab, f, fmt) in enumerate(kpis):
+        col = [1, 3, 5, 7, 9, 11][j]
+        a = s.cell(9, col, lab); a.font = Font(name=F, size=9, bold=True, color="595959")
+        b = s.cell(10, col, f); b.number_format = fmt; b.alignment = Alignment(horizontal="left")
+        b.font = Font(name=F, size=20, bold=True, color=RED if j == 4 else (GREEN if j in (1, 3) else NAVY))
+    s.row_dimensions[10].height = 30
+
+    # Planner table
+    r0 = 13
+    th = ["Load Planner", "Total", "Archived", "Left", "% Done", "Oldest Left", "Left > 14 Days", "Status"]
+    for j, h in enumerate(th, 1):
+        c = s.cell(r0, j, h); c.font = hdr_font; c.fill = hdr_fill
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    r = r0
+    bot_header_done = False
+    for p, rr in g.iterrows():
+        if rr.IsBot and not bot_header_done:
+            r += 1
+            c = s.cell(r, 1, "Bot-planned / unassigned — needs an owner")
+            c.font = Font(name=F, bold=True, italic=True, color="7F7F7F", size=9)
+            bot_header_done = True
+        r += 1
+        q = f'{P},$A{r}'
+        s.cell(r, 1, p)
+        s.cell(r, 2, f"=COUNTIFS({q},{rng})")
+        s.cell(r, 3, f"=COUNTIFS({q},{A},TRUE,{rng})")
+        s.cell(r, 4, f"=B{r}-C{r}")
+        s.cell(r, 5, f'=IF(B{r}=0,"",C{r}/B{r})')
+        s.cell(r, 6, f'=IF(D{r}=0,"—",_xlfn.MINIFS({D},{P},$A{r},{A},FALSE,{rng}))')
+        s.cell(r, 7, f'=COUNTIFS({q},{A},FALSE,{E},">14",{rng})')
+        s.cell(r, 8, f'=IF(B{r}=0,"Not in range",IF(D{r}=0,"✓ Done",""))')
+    last_row = r
+    tr = r + 1
+    s.cell(tr, 1, "Total")
+    for col, f in [(2, f"=SUM(B{r0+1}:B{last_row})"), (3, f"=SUM(C{r0+1}:C{last_row})"), (4, f"=B{tr}-C{tr}"),
+                   (5, f'=IF(B{tr}=0,"",C{tr}/B{tr})'), (6, "=K10"), (7, f"=SUM(G{r0+1}:G{last_row})")]:
+        s.cell(tr, col, f)
+    for rr_ in range(r0 + 1, tr + 1):
+        for cc in range(1, 9):
+            x = s.cell(rr_, cc)
+            if x.font is None or not x.font.italic:
+                x.font = Font(name=F, bold=(rr_ == tr))
+            x.border = Border(bottom=thin)
+            if rr_ == tr:
+                x.fill = PatternFill("solid", fgColor="D9E1F2"); x.border = Border(top=Side(style="medium"))
+        for cc in (2, 3, 4, 7):
+            s.cell(rr_, cc).number_format = "#,##0"; s.cell(rr_, cc).alignment = Alignment(horizontal="right")
+        s.cell(rr_, 5).number_format = "0%"
+        s.cell(rr_, 6).number_format = "mm/dd/yyyy"; s.cell(rr_, 6).alignment = Alignment(horizontal="right")
+        s.cell(rr_, 8).alignment = Alignment(horizontal="center")
+    s.conditional_formatting.add(f"E{r0+1}:E{tr}", DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1, color="63BE7B"))
+    s.conditional_formatting.add(f"G{r0+1}:G{tr}", CellIsRule(operator="greaterThan", formula=["0"], font=Font(name=F, bold=True, color=RED)))
+    s.conditional_formatting.add(f"H{r0+1}:H{tr}", CellIsRule(operator="equal", formula=['"✓ Done"'], font=Font(name=F, bold=True, color=GREEN)))
+    for i, w in enumerate([30, 12, 12, 12, 14, 14, 14, 14, 16, 4, 16], 1):
+        s.column_dimensions[chr(64 + i)].width = w
+    s.cell(tr + 2, 1, "Numbers recalculate whenever anyone changes Archived on the Loads sheet. "
+                      "Days Since Delivery counts from today each time the file is opened.").font = Font(name=F, italic=True, size=9, color="7F7F7F")
+
+    for ws in (s, L):
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def build_report(raw_df, source_name, as_of=None, min_days=DEFAULT_MIN_DAYS):
     """Main entry point (used by the XDock dashboard): raw export -> (html, delivered_df, planner_summary)."""
     as_of = as_of or datetime.now()
@@ -366,6 +532,7 @@ def main():
     ap.add_argument("--min-days", type=int, default=DEFAULT_MIN_DAYS,
                     help="Only include loads delivered at least this many days ago (default 7)")
     ap.add_argument("-o", "--output", help="Output HTML path (default: Loads_To_Archive.html next to the export)")
+    ap.add_argument("--xlsx", action="store_true", help="Also write Loads_To_Archive.xlsx (shared tracker for SharePoint)")
     args = ap.parse_args()
 
     src = Path(args.export)
@@ -373,6 +540,10 @@ def main():
     html_text, d, g = build_report(read_export(src), src.name, min_days=args.min_days)
     out.write_text(html_text, encoding="utf-8")
     print(f"Delivered loads to archive: {len(d)}  ->  {out.resolve()}")
+    if args.xlsx:
+        x = out.with_suffix(".xlsx")
+        x.write_bytes(build_workbook(d, g, src.name, min_days=args.min_days))
+        print(f"Shared tracker workbook  ->  {x.resolve()}")
     for p, r in g.iterrows():
         print(f"  {p:<32} {int(r.Loads):>4}")
 
