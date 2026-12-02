@@ -1895,11 +1895,14 @@ def render_fob_tab():
     with col3:
         vendor = st.text_input("Vendor (for the file name)", value=mod.vendor_from_filename(uploaded.name),
                                key=f"fob_vendor_{uploaded.name}")
+        pct = st.number_input("Add % to FOB", min_value=-100.0, max_value=1000.0, value=0.0, step=1.0,
+                              format="%.2f", key="fob_pct",
+                              help="Added to every FOB before rounding. 20 means 200 becomes 240. Leave at 0 for no change.")
 
     try:
         res = mod.build(io.BytesIO(uploaded.getvalue()), uploaded.name, default_date=default_date,
                         use_file_dates=(date_mode == "Use dates from the file"),
-                        past_to_today=past_to_today, today=today)
+                        past_to_today=past_to_today, today=today, pct=pct)
     except Exception as exc:
         st.markdown(f'<div class="error-box"><b>Could not build the script:</b> {_html.escape(str(exc))}</div>', unsafe_allow_html=True)
         return
